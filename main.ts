@@ -32,6 +32,18 @@ const ENTRY_BARS = 120;
 // the last EXIT_BARS bars. 90 bars = ninety minutes.
 const EXIT_BARS = 90;
 
+// Fallback so the entry can never end a window with zero trades (the race
+// guardrails rank a zero-trade entry below every entry that made at least
+// one). If nothing has filled by bar 1080 (the last six hours) the bot
+// switches to a faster 30-bar breakout for the rest of the window: enter on
+// a close above the highest high of the previous 30 bars, exit on a close
+// below the lowest low of the previous 30 bars. On the dev window the
+// primary rule fires long before bar 1080, so this never activates there;
+// it only exists to guarantee at least one trade on a flat or falling race
+// window, where zero trades would mean no prize whatever the PnL.
+const FALLBACK_BAR = 1080;
+const FALLBACK_BARS = 30;
+
 // Slippage allowance on every order, in basis points. One-minute moves on
 // this market are tiny (the dev window's largest single-minute move is under
 // 100 bps), so 200 bps of headroom means a fill is essentially never
@@ -42,6 +54,11 @@ const MAX_SLIPPAGE_BPS = 200;
 const closes: bigint[] = [];
 const highs: bigint[] = [];
 const lows: bigint[] = [];
+
+// How many of our orders have actually filled, and whether the fallback
+// rule has taken over for the rest of the window.
+let filledTrades = 0;
+let fallbackArmed = false;
 
 function maxOf(values: bigint[]): bigint {
   let m = values[0] as bigint;
@@ -56,9 +73,13 @@ function minOf(values: bigint[]): bigint {
 }
 
 await runBars({
-  onBatch(state: BarsState, _batch: Batch): OrderInput[] {
+  onBatch(state: BarsState, batch: Batch): OrderInput[] {
     // No warm-up in this competition, but never trade on one if there were.
     if (state.warmingUp) return [];
+
+    // Count the fills of our previous orders, so the fallback knows whether
+    // this run has traded at all yet.
+    for (const fill of batch.fills) if (fill.status === 'filled') filledTrades++;
 
     const bar = state.latest.get(SYMBOL);
     if (bar === undefined) return [];
@@ -72,19 +93,28 @@ await runBars({
     const i = closes.length - 1; // index of the bar just closed
 
     if (qty === 0n) {
-      // Flat: enter on a 120-bar high breakout.
+      // Flat: enter on a 120-bar high breakout, or on the faster fallback
+      // breakout once the window is nearly over with no trade yet.
       if (i >= ENTRY_BARS) {
         const breakoutHigh = maxOf(highs.slice(i - ENTRY_BARS, i));
         if (close > breakoutHigh && state.cash > 0n) {
           return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS }];
         }
       }
+      if (!fallbackArmed && filledTrades === 0 && state.seq >= FALLBACK_BAR && i >= FALLBACK_BARS) {
+        const fallbackHigh = maxOf(highs.slice(i - FALLBACK_BARS, i));
+        if (close > fallbackHigh && state.cash > 0n) {
+          fallbackArmed = true;
+          return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+        }
+      }
       return [];
     }
 
-    // Long: exit on a 90-bar low breakdown.
-    if (i >= EXIT_BARS) {
-      const breakdownLow = minOf(lows.slice(i - EXIT_BARS, i));
+    // Long: exit on a 90-bar low breakdown (30-bar while the fallback is armed).
+    const exitBars = fallbackArmed ? FALLBACK_BARS : EXIT_BARS;
+    if (i >= exitBars) {
+      const breakdownLow = minOf(lows.slice(i - exitBars, i));
       if (close < breakdownLow) {
         return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
       }

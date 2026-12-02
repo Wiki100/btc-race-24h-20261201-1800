@@ -22,7 +22,10 @@ This bot trades rarely and only on a confirmed breakout:
   90 bars — sell the whole position.
 
 Being long only in confirmed uptrends also caps the damage when the market
-trends down: the bot stays flat instead of riding the fall.
+trends down: the bot stays flat instead of riding the fall. One fallback
+keeps it from ever ending a window with zero trades (which the guardrails
+would rank below every trading entry): if nothing has filled by bar 1080,
+it switches to a faster 30-bar breakout for the rest of the window.
 
 ## Dev window result (local grade, official harness)
 
